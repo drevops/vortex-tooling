@@ -76,6 +76,18 @@ $provision_verify_config = getenv_default('VORTEX_PROVISION_VERIFY_CONFIG_UNCHAN
 // configuration imports, deployment hooks and deploy steps have run.
 $provision_verify_config_after_provision = getenv_default('VORTEX_PROVISION_VERIFY_CONFIG_UNCHANGED_AFTER_PROVISION', '0');
 
+// Verify that the Drupal status report contains no errors.
+//
+// If enabled, the provision will fail once all operations have run if any
+// requirement in the status report ('drush core:requirements') has the error
+// severity. Warnings never fail the provision.
+$provision_verify_status_report = getenv_default('VORTEX_PROVISION_VERIFY_STATUS_REPORT', '0');
+
+// Comma-separated list of status report requirement keys to ignore when
+// verifying the status report. Run 'drush core:requirements --format=yaml' to
+// see the keys.
+$provision_verify_status_report_exclude = getenv_default('VORTEX_PROVISION_VERIFY_STATUS_REPORT_EXCLUDE', '');
+
 // Skip cache rebuild after database updates.
 $provision_cache_rebuild_after_db_update_skip = getenv_default('VORTEX_PROVISION_CACHE_REBUILD_AFTER_DB_UPDATE_SKIP', '0');
 
@@ -119,7 +131,14 @@ $drupal_admin_email = getenv_default('DRUPAL_ADMIN_EMAIL', '');
 $sanitize_db_email = getenv_default('VORTEX_PROVISION_SANITIZE_DB_EMAIL', 'user+%uid@localhost');
 
 // Database sanitized account password replacement.
-$sanitize_db_password = getenv_default('VORTEX_PROVISION_SANITIZE_DB_PASSWORD', (string) random_int(100000000, 999999999));
+//
+// When empty, a random 32-character hex string is generated from a
+// cryptographically secure source.
+$sanitize_db_password = getenv_default('VORTEX_PROVISION_SANITIZE_DB_PASSWORD', '');
+
+if ($sanitize_db_password === '') {
+  $sanitize_db_password = bin2hex(random_bytes(16));
+}
 
 // Replace username with mail.
 $sanitize_db_replace_username_with_email = getenv_default('VORTEX_PROVISION_SANITIZE_DB_REPLACE_USERNAME_WITH_EMAIL', '0');
@@ -155,13 +174,16 @@ function yesno(string $value): string {
  *   The exit code of the re-run.
  */
 function provision_capture_log(string $log_dir): int {
-  @mkdir($log_dir, 0700, TRUE);
+  if (!is_link($log_dir) && !is_dir($log_dir)) {
+    @mkdir($log_dir, 0700, TRUE);
+  }
 
-  $log_file = $log_dir . '/provision.log';
-  $handle = @fopen($log_file, 'w');
-  if ($handle !== FALSE) {
-    @chmod($log_dir, 0700);
-    @chmod($log_file, 0600);
+  // Another account can plant a symlink or a directory at the log path under
+  // a shared parent such as '/tmp', so the log is written only to a directory
+  // owned by the current account.
+  $handle = log_dir_prepare($log_dir) ? log_file_create($log_dir . '/provision.log') : FALSE;
+  if ($handle === FALSE) {
+    NOTE('Skipped writing the provision log as %s is not a directory owned by the current user.', $log_dir);
   }
 
   // Force the guard on in the child environment so the re-run provisions
@@ -299,6 +321,9 @@ function provision_from_profile(string $profile, string $site_name, string $site
     '--site-name=' . escapeshellarg($site_name),
     '--site-mail=' . escapeshellarg($site_email),
     '--account-name=admin',
+    // Drush prints the uid 1 password when it generates one, and the output
+    // can reach the provision log and deployment notifications.
+    '--account-pass=' . escapeshellarg(bin2hex(random_bytes(16))),
     'install_configure_form.enable_update_status_module=NULL',
     'install_configure_form.enable_update_status_emails=NULL',
   ];
@@ -315,13 +340,24 @@ function provision_from_profile(string $profile, string $site_name, string $site
     // Database may exist in non-bootstrappable state - truncate it.
     drush('sql:drop', $drop_exit_code);
 
-    drush('site:install ' . implode(' ', $opts));
+    // The failure message names the command without its arguments, so the
+    // uid 1 password stays out of the output.
+    $install_exit_code = 0;
+    drush('site:install ' . implode(' ', $opts), $install_exit_code);
+    if ($install_exit_code !== 0) {
+      throw new \RuntimeException('Drush command failed: site:install');
+    }
 
     // On fallback, enable Shield to protect the site and skip post-provision
     // operations since the site was installed from profile without
     // configuration.
     if ($is_fallback) {
-      drush('pm:install shield');
+      if (is_dir(getenv_default('WEBROOT', 'web') . '/modules/contrib/shield')) {
+        drush('pm:install shield');
+      }
+      else {
+        NOTE('Shield is not available, so the site is not protected.');
+      }
       putenv('VORTEX_PROVISION_POST_OPERATIONS_SKIP=1');
     }
   });
@@ -345,7 +381,13 @@ function sanitize_db(string $sanitize_email, string $sanitize_password, bool $re
   INFO('Sanitizing database.');
 
   TASK('Sanitizing database using drush sql:sanitize.', 'Sanitized database using drush sql:sanitize.', function () use ($sanitize_email, $sanitize_password): void {
-    drush(sprintf('sql:sanitize --sanitize-password=%s --sanitize-email=%s', escapeshellarg($sanitize_password), escapeshellarg($sanitize_email)));
+    // The failure message names the command without its arguments, so the
+    // sanitized account password stays out of the output.
+    $sanitize_exit_code = 0;
+    drush(sprintf('sql:sanitize --sanitize-password=%s --sanitize-email=%s', escapeshellarg($sanitize_password), escapeshellarg($sanitize_email)), $sanitize_exit_code);
+    if ($sanitize_exit_code !== 0) {
+      throw new \RuntimeException('Drush command failed: sql:sanitize');
+    }
   });
 
   if ($replace_username_with_email) {
@@ -462,6 +504,7 @@ NOTE('Skip DB sanitization           : %s', yesno($provision_sanitize_db_skip));
 NOTE('Skip post-provision operations : %s', yesno($provision_post_operations_skip));
 NOTE('Verify config after update     : %s', yesno($provision_verify_config));
 NOTE('Verify config after provision  : %s', yesno($provision_verify_config_after_provision));
+NOTE('Verify status report           : %s', yesno($provision_verify_status_report));
 NOTE('Use maintenance mode           : %s', yesno($provision_use_maintenance_mode));
 echo PHP_EOL;
 
@@ -750,6 +793,32 @@ if ($provision_verify_config_after_provision === '1' && $site_has_config_files) 
       echo $config_status . PHP_EOL;
       NOTE('Review the changes and export the updated configuration.');
       throw new \RuntimeException('Configuration was changed by post-provision operations.');
+    }
+  });
+  echo PHP_EOL;
+}
+
+if ($provision_verify_status_report === '1') {
+  TASK('Verifying that the Drupal status report contains no errors.', 'Verified that the Drupal status report contains no errors.', function () use ($provision_verify_status_report_exclude): void {
+    $command = 'core:requirements --severity=2 --field=title --format=list';
+    if ($provision_verify_status_report_exclude !== '') {
+      $command .= ' --ignore=' . escapeshellarg($provision_verify_status_report_exclude);
+    }
+
+    // The command exits with 0 even when requirements have errors, so a
+    // non-zero exit code means the status report could not be read.
+    $status_exit_code = 0;
+    $status_errors = trim(drush($command, $status_exit_code));
+    if ($status_exit_code !== 0) {
+      throw new \RuntimeException('Unable to read the Drupal status report.');
+    }
+
+    if ($status_errors !== '') {
+      NOTE('The following requirements in the Drupal status report have errors:');
+      echo $status_errors . PHP_EOL;
+      NOTE("Review the status report with 'drush core:requirements'.");
+      NOTE('Ignore a known and accepted error with VORTEX_PROVISION_VERIFY_STATUS_REPORT_EXCLUDE.');
+      throw new \RuntimeException('Drupal status report contains errors.');
     }
   });
   echo PHP_EOL;
